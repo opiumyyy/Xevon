@@ -2,12 +2,12 @@
   "use strict";
 
   const cfg = window.XEVON_ACCOUNTS || {};
-  const ACCOUNTS_KEY = cfg.storageKey || "xevon.accounts.v1";
-  const SESSION_KEY = cfg.sessionKey || "xevon.session.v1";
-  const TEAM_CODES = cfg.teamCodes || {};
-  const ITERATIONS = 210000;
-  const MAX_FAILS = 5;
-  const LOCK_MS = 30000;
+  const SUPABASE_URL = String(cfg.supabaseUrl || "").trim().replace(/\/+$/, "");
+  const SUPABASE_KEY = String(cfg.supabaseKey || "").trim();
+  const SESSION_KEY = cfg.sessionKey || "xevon.session.v2";
+  const AUTH_URL = SUPABASE_URL + "/auth/v1";
+  const REST_URL = SUPABASE_URL + "/rest/v1";
+  const READY = SUPABASE_URL.startsWith("https://") && SUPABASE_KEY.startsWith("sb_publishable_");
 
   const roleRank = { reg: 1, dev: 2, staff: 3, owner: 4 };
   const roleInfo = {
@@ -40,6 +40,7 @@
   const $ = (id) => document.getElementById(id);
   const authPanel = $("authPanel");
   const dashboard = $("dashboard");
+  const accountHero = $("accountHero");
   const tabSignin = $("tabSignin");
   const tabCreate = $("tabCreate");
   const signinForm = $("signinForm");
@@ -50,68 +51,13 @@
   const createButton = $("createButton");
   const remember = $("remember");
   const rememberCreate = $("rememberCreate");
+  const teamStats = $("teamStats");
+  const teamList = $("teamList");
 
-  const enc = new TextEncoder();
   let fails = 0;
   let lockUntil = 0;
-
-  const toB64 = (bytes) => btoa(String.fromCharCode(...bytes));
-  const fromB64 = (value) => Uint8Array.from(atob(value), (c) => c.charCodeAt(0));
-
-  const randomSalt = () => {
-    const bytes = new Uint8Array(16);
-    crypto.getRandomValues(bytes);
-    return toB64(bytes);
-  };
-
-  const newId = () => {
-    if (crypto.randomUUID) return crypto.randomUUID();
-    const bytes = new Uint8Array(16);
-    crypto.getRandomValues(bytes);
-    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-  };
-
-  async function derive(password, saltB64) {
-    const key = await crypto.subtle.importKey(
-      "raw",
-      enc.encode(password),
-      "PBKDF2",
-      false,
-      ["deriveBits"]
-    );
-    const bits = await crypto.subtle.deriveBits(
-      { name: "PBKDF2", salt: fromB64(saltB64), iterations: ITERATIONS, hash: "SHA-256" },
-      key,
-      256
-    );
-    return toB64(new Uint8Array(bits));
-  }
-
-  async function sha256Hex(text) {
-    const digest = await crypto.subtle.digest("SHA-256", enc.encode(text));
-    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
-  }
-
-  function safeEqual(a, b) {
-    if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
-    let out = 0;
-    for (let i = 0; i < a.length; i += 1) out |= a.charCodeAt(i) ^ b.charCodeAt(i);
-    return out === 0;
-  }
-
-  function readAccounts() {
-    try {
-      const data = JSON.parse(localStorage.getItem(ACCOUNTS_KEY) || "[]");
-      if (!Array.isArray(data)) return [];
-      return data.filter((a) => a && a.id && a.email && a.salt && a.hash && roleRank[a.role]);
-    } catch {
-      return [];
-    }
-  }
-
-  function saveAccounts(accounts) {
-    localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(accounts));
-  }
+  let currentSession = null;
+  let memorySession = null;
 
   function setStatus(element, text, type) {
     element.textContent = text;
@@ -153,41 +99,208 @@
     showTab(next === 1 ? "create" : "signin", true);
   });
 
-  function startSession(id, rememberMe) {
-    const data = JSON.stringify({
-      id,
-      exp: Date.now() + (rememberMe ? 30 : 1) * 24 * 60 * 60 * 1000,
-    });
-    localStorage.removeItem(SESSION_KEY);
-    sessionStorage.removeItem(SESSION_KEY);
-    (rememberMe ? localStorage : sessionStorage).setItem(SESSION_KEY, data);
-  }
+  // Session storage
 
-  function readSession() {
+  function readStored() {
+    if (memorySession) return memorySession;
     try {
-      const raw =
-        localStorage.getItem(SESSION_KEY) || sessionStorage.getItem(SESSION_KEY);
-      const session = JSON.parse(raw || "null");
-      if (!session || !session.id || !session.exp || Date.now() > session.exp) {
-        clearSession();
-        return null;
-      }
-      return session;
+      const raw = localStorage.getItem(SESSION_KEY) || sessionStorage.getItem(SESSION_KEY);
+      if (!raw) return null;
+      const data = JSON.parse(raw);
+      if (!data || typeof data.token !== "string" || typeof data.uid !== "string") return null;
+      return data;
     } catch {
       return null;
     }
   }
 
-  function clearSession() {
-    localStorage.removeItem(SESSION_KEY);
-    sessionStorage.removeItem(SESSION_KEY);
+  function clearStored() {
+    memorySession = null;
+    try {
+      localStorage.removeItem(SESSION_KEY);
+      sessionStorage.removeItem(SESSION_KEY);
+    } catch {
+      /* Storage is not open. Keep going with the memory copy. */
+    }
   }
 
-  function renderTeam(accounts) {
-    const stats = $("teamStats");
-    const list = $("teamList");
-    stats.replaceChildren();
-    list.replaceChildren();
+  function writeStored(session) {
+    memorySession = session;
+    try {
+      localStorage.removeItem(SESSION_KEY);
+      sessionStorage.removeItem(SESSION_KEY);
+      (session.remember ? localStorage : sessionStorage).setItem(SESSION_KEY, JSON.stringify(session));
+    } catch {
+      /* Storage is not open. Keep going with the memory copy. */
+    }
+  }
+
+  function toSession(data, prev = null) {
+    if (!data || typeof data.access_token !== "string" || !data.access_token) return null;
+    const who = data.user && typeof data.user.id === "string" ? data.user : prev;
+    if (!who) return null;
+    const uid = who.id || (prev ? prev.uid : "");
+    if (!uid) return null;
+    const expAt = Number(data.expires_at);
+    const expiresIn = Number(data.expires_in);
+    const exp = expAt > 0 ? (expAt > 1e12 ? expAt : expAt * 1000) : Date.now() + (expiresIn > 0 ? expiresIn : 3600) * 1000;
+    return {
+      token: data.access_token,
+      refresh: typeof data.refresh_token === "string" ? data.refresh_token : prev && prev.refresh ? prev.refresh : "",
+      exp,
+      uid,
+      email: typeof who.email === "string" ? who.email : prev ? prev.email : "",
+      remember: prev ? prev.remember !== false : true,
+    };
+  }
+
+  // Supabase API helpers
+
+  async function authFetch(path, { method = "GET", body, token } = {}) {
+    const headers = { apikey: SUPABASE_KEY };
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    if (token) headers.Authorization = "Bearer " + token;
+    const res = await fetch(AUTH_URL + path, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      cache: "no-store",
+    });
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
+      data = null;
+    }
+    return { ok: res.ok, status: res.status, data };
+  }
+
+  async function restFetch(path, { method = "GET", body, token } = {}) {
+    const headers = { apikey: SUPABASE_KEY, Authorization: "Bearer " + (token || SUPABASE_KEY) };
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    const res = await fetch(REST_URL + path, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      cache: "no-store",
+    });
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
+      data = null;
+    }
+    return { ok: res.ok, status: res.status, data };
+  }
+
+  function errorCode(data) {
+    if (!data || typeof data !== "object") return "";
+    return String(data.error_code || data.code || data.error || "").toLowerCase();
+  }
+
+  function errorText(data) {
+    if (!data || typeof data !== "object") return "";
+    return String(data.msg || data.message || data.error_description || "").toLowerCase();
+  }
+
+  function isBadPassword(data) {
+    const code = errorCode(data);
+    const msg = errorText(data);
+    return code === "invalid_credentials" || msg.includes("invalid login credentials");
+  }
+
+  function signInError(data) {
+    const code = errorCode(data);
+    const msg = errorText(data);
+    if (isBadPassword(data)) {
+      return "Email or password is not correct.";
+    }
+    if (code === "email_not_confirmed" || msg.includes("email not confirmed")) {
+      return "Confirm your email first. Check your inbox for the link.";
+    }
+    if (code.includes("rate_limit") || msg.includes("rate limit") || msg.includes("too many")) {
+      return "Too many tries. Wait a minute and try again.";
+    }
+    return "Could not sign in. Try again.";
+  }
+
+  function signUpError(data) {
+    const code = errorCode(data);
+    const msg = errorText(data);
+    if (code === "user_already_exists" || code === "email_exists" || msg.includes("already registered") || msg.includes("already been registered")) {
+      return "This email already has an account. Sign in.";
+    }
+    if (code === "weak_password" || msg.includes("password")) {
+      return "The password is too weak. Use 8 or more characters, a letter and a number.";
+    }
+    if (code === "signup_disabled") return "New accounts are closed right now.";
+    if (code === "email_address_invalid" || code === "validation_failed") return "Check the email address and try again.";
+    if (code.includes("rate_limit") || msg.includes("rate limit") || msg.includes("too many")) {
+      return "Too many tries. Wait a minute and try again.";
+    }
+    return "Could not make the account. Try again.";
+  }
+
+  function sessionExpired(session) {
+    return !(Number(session.exp) > Date.now() + 60000);
+  }
+
+  async function getSession() {
+    const stored = readStored();
+    if (!stored) return null;
+    if (!sessionExpired(stored)) return stored;
+    if (!stored.refresh) {
+      clearStored();
+      return null;
+    }
+    try {
+      const res = await authFetch("/token?grant_type=refresh_token", {
+        method: "POST",
+        body: { refresh_token: stored.refresh },
+      });
+      if (!res.ok) {
+        clearStored();
+        return null;
+      }
+      const next = toSession(res.data, stored);
+      if (!next) {
+        clearStored();
+        return null;
+      }
+      writeStored(next);
+      return next;
+    } catch {
+      return stored;
+    }
+  }
+
+  async function codeRole(code) {
+    const res = await restFetch("/rpc/xevon_code_role", { method: "POST", body: { p_code: code } });
+    if (!res.ok) throw new Error("code check");
+    return typeof res.data === "string" && roleRank[res.data] ? res.data : null;
+  }
+
+  async function loadProfile(session) {
+    const res = await restFetch(
+      "/profiles?id=eq." + encodeURIComponent(session.uid) + "&select=id,name,role,created_at",
+      { token: session.token }
+    );
+    if (!res.ok) {
+      const err = new Error("profile");
+      err.status = res.status;
+      throw err;
+    }
+    const row = Array.isArray(res.data) ? res.data[0] : null;
+    if (!row || typeof row.name !== "string" || !roleRank[row.role]) {
+      throw new Error("profile");
+    }
+    return { name: row.name || "User", role: row.role };
+  }
+
+  function renderTeam(rows) {
+    const accounts = rows.filter((a) => a && typeof a.name === "string" && roleRank[a.role]);
+    teamStats.replaceChildren();
+    teamList.replaceChildren();
 
     const count = (role) => accounts.filter((a) => a.role === role).length;
     [["All", accounts.length], ["Owner", count("owner")], ["Staff", count("staff")], ["Dev", count("dev")], ["Regular", count("reg")]].forEach(
@@ -197,21 +310,21 @@
         const strong = document.createElement("strong");
         strong.textContent = String(value);
         pill.append(strong, " " + label);
-        stats.append(pill);
+        teamStats.append(pill);
       }
     );
 
     if (!accounts.length) {
       const empty = document.createElement("li");
       empty.className = "team-empty";
-      empty.textContent = "No accounts in this browser yet.";
-      list.append(empty);
+      empty.textContent = "No accounts yet.";
+      teamList.append(empty);
       return;
     }
 
     accounts
       .slice()
-      .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)))
+      .sort((a, b) => String(a.created_at || "").localeCompare(String(b.created_at || "")))
       .forEach((account) => {
         const row = document.createElement("li");
         row.className = "team-row";
@@ -222,23 +335,47 @@
         badge.className = "role-badge role-" + account.role;
         badge.textContent = roleInfo[account.role].label;
         row.append(name, badge);
-        list.append(row);
+        teamList.append(row);
       });
   }
 
-  function enter(account, focusHeading = true) {
-    $("accountHero").hidden = true;
+  async function loadTeam(session) {
+    teamStats.replaceChildren();
+    teamList.replaceChildren();
+    const wait = document.createElement("li");
+    wait.className = "team-empty";
+    wait.textContent = "Loading...";
+    teamList.append(wait);
+    try {
+      const res = await restFetch("/profiles?select=id,name,role,created_at&order=created_at.asc", {
+        token: session.token,
+      });
+      if (!res.ok) throw new Error("team");
+      if (currentSession !== session) return;
+      renderTeam(Array.isArray(res.data) ? res.data : []);
+    } catch {
+      if (currentSession !== session) return;
+      teamList.replaceChildren();
+      const err = document.createElement("li");
+      err.className = "team-empty";
+      err.textContent = "Could not load the team list. Reload the page to try again.";
+      teamList.append(err);
+    }
+  }
+
+  function enter(profile, session, focusHeading = false) {
+    accountHero.hidden = true;
     authPanel.hidden = true;
     dashboard.hidden = false;
 
-    $("dashName").textContent = account.name;
-    $("dashEmail").textContent = account.email;
+    $("dashName").textContent = profile.name;
+    $("dashEmail").textContent = session.email;
 
     const badge = $("dashRole");
-    badge.className = "role-badge role-" + account.role;
-    badge.textContent = roleInfo[account.role].label;
+    badge.className = "role-badge role-" + profile.role;
+    badge.textContent = roleInfo[profile.role].label;
 
-    const info = roleInfo[account.role];
+    const info = roleInfo[profile.role];
     $("accessTitle").textContent = info.title;
     $("accessText").textContent = info.text;
 
@@ -250,21 +387,41 @@
       list.append(li);
     });
 
-    const rank = roleRank[account.role];
+    const rank = roleRank[profile.role];
     document.querySelectorAll("[data-min-role]").forEach((section) => {
       section.hidden = rank < roleRank[section.dataset.minRole];
     });
 
-    if (rank >= roleRank.staff) renderTeam(readAccounts());
+    if (rank >= roleRank.staff) {
+      loadTeam(session);
+    } else {
+      teamStats.replaceChildren();
+      teamList.replaceChildren();
+    }
 
     document.title = "Your account — Xevon";
     window.scrollTo(0, 0);
     if (focusHeading) $("dash-title").focus({ preventScroll: true });
   }
 
+  async function enterAccount(session, statusEl, focusHeading = false) {
+    const targetStatus = statusEl || signinStatus;
+    let profile;
+    try {
+      profile = await loadProfile(session);
+    } catch (err) {
+      if (err && (err.status === 401 || err.status === 403)) clearStored();
+      setStatus(targetStatus, "Could not load your account profile. Try again later.", "error");
+      return false;
+    }
+    currentSession = session;
+    enter(profile, session, focusHeading);
+    return true;
+  }
+
   function exit() {
-    clearSession();
-    $("accountHero").hidden = false;
+    currentSession = null;
+    accountHero.hidden = false;
     dashboard.hidden = true;
     authPanel.hidden = false;
     signinForm.reset();
@@ -273,30 +430,54 @@
     rememberCreate.checked = true;
     setStatus(signinStatus, "", "");
     setStatus(createStatus, "", "");
+    teamStats.replaceChildren();
+    teamList.replaceChildren();
+    document.title = "Your account — Xevon";
     showTab("signin");
     window.scrollTo(0, 0);
   }
 
-  $("signOut").addEventListener("click", exit);
-
-  async function roleForCode(code) {
-    if (!code) return "reg";
-    const hash = await sha256Hex(code.trim().toUpperCase());
-    if (TEAM_CODES.owner && safeEqual(hash, TEAM_CODES.owner)) return "owner";
-    if (TEAM_CODES.dev && safeEqual(hash, TEAM_CODES.dev)) return "dev";
-    if (TEAM_CODES.staff && safeEqual(hash, TEAM_CODES.staff)) return "staff";
-    return null;
+  function registerFail() {
+    fails += 1;
+    if (fails >= MAX_FAILS) {
+      fails = 0;
+      lockUntil = Date.now() + LOCK_MS;
+      setStatus(signinStatus, "Too many tries. Wait 30 seconds.", "error");
+      return true;
+    }
+    return false;
   }
+
+  const MAX_FAILS = 5;
+  const LOCK_MS = 30000;
+
+  $("signOut").addEventListener("click", async () => {
+    const session = currentSession || readStored();
+    clearStored();
+    exit();
+    if (session && session.token) {
+      try {
+        await authFetch("/logout", { method: "POST", token: session.token });
+      } catch {
+        /* The session is gone from this browser. That is enough to sign out. */
+      }
+    }
+  });
 
   createForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     setStatus(createStatus, "", "");
 
+    if (!READY) {
+      setStatus(createStatus, "Accounts are not set up yet. Try again later.", "error");
+      return;
+    }
+
     const name = $("createName").value.trim();
     const email = $("createEmail").value.trim().toLowerCase();
     const password = $("createPassword").value;
     const repeat = $("createPassword2").value;
-    const code = $("createCode").value;
+    const code = $("createCode").value.trim().toUpperCase();
 
     if (name.length < 2) {
       setStatus(createStatus, "Add a name with 2 or more characters.", "error");
@@ -319,47 +500,50 @@
       return;
     }
 
-    const accounts = readAccounts();
-    if (accounts.some((a) => a.email === email)) {
-      setStatus(createStatus, "This email already has an account here. Sign in.", "error");
-      showTab("signin");
-      $("signinEmail").value = email;
-      return;
-    }
-
-    if (!crypto.subtle) {
-      setStatus(createStatus, "This browser cannot save an account. Use a modern browser.", "error");
-      return;
-    }
-
     createButton.disabled = true;
     createButton.textContent = "Working...";
     try {
-      const role = await roleForCode(code);
-      if (!role) {
-        setStatus(createStatus, "That team code is not valid.", "error");
-        $("createCode").focus();
+      if (code) {
+        let role = null;
+        try {
+          role = await codeRole(code);
+        } catch {
+          setStatus(createStatus, "Could not check the team code. Try again.", "error");
+          $("createCode").focus();
+          return;
+        }
+        if (!role) {
+          setStatus(createStatus, "That team code is not valid.", "error");
+          $("createCode").focus();
+          return;
+        }
+      }
+
+      const redirect = new URL("./", window.location.href).href;
+      const res = await authFetch("/signup?redirect_to=" + encodeURIComponent(redirect), {
+        method: "POST",
+        body: { email, password, data: { name, code } },
+      });
+      if (!res.ok) {
+        setStatus(createStatus, signUpError(res.data), "error");
         return;
       }
-      const salt = randomSalt();
-      const hash = await derive(password, salt);
-      const account = {
-        id: newId(),
-        name,
-        email,
-        salt,
-        hash,
-        role,
-        createdAt: new Date().toISOString(),
-      };
-      accounts.push(account);
-      saveAccounts(accounts);
-      startSession(account.id, rememberCreate.checked);
+
+      const session = toSession(res.data);
+      if (!session) {
+        createForm.reset();
+        showTab("signin");
+        $("signinEmail").value = email;
+        setStatus(signinStatus, "Account made. Check your email and click the link to confirm it.", "ok");
+        return;
+      }
+
+      session.remember = rememberCreate.checked;
+      writeStored(session);
       createForm.reset();
-      setStatus(createStatus, "", "");
-      enter(account);
+      await enterAccount(session, createStatus, true);
     } catch {
-      setStatus(createStatus, "The account was not saved. Try again.", "error");
+      setStatus(createStatus, "Could not make the account. Check your connection and try again.", "error");
     } finally {
       createButton.disabled = false;
       createButton.textContent = "Create account";
@@ -370,6 +554,11 @@
     event.preventDefault();
     setStatus(signinStatus, "", "");
 
+    if (!READY) {
+      setStatus(signinStatus, "Accounts are not set up yet. Try again later.", "error");
+      return;
+    }
+
     if (Date.now() < lockUntil) {
       const wait = Math.ceil((lockUntil - Date.now()) / 1000);
       setStatus(signinStatus, `Too many tries. Wait ${wait} seconds.`, "error");
@@ -378,46 +567,42 @@
 
     const email = $("signinEmail").value.trim().toLowerCase();
     const password = $("signinPassword").value;
-    const accounts = readAccounts();
-    const account = accounts.find((a) => a.email === email);
-
-    if (!account) {
-      if (registerFail()) return;
-      setStatus(signinStatus, "Email or password is not correct.", "error");
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !password) {
+      setStatus(signinStatus, "Add your email and password.", "error");
       return;
     }
 
     signinButton.disabled = true;
     signinButton.textContent = "Checking...";
     try {
-      const hash = await derive(password, account.salt);
-      if (!safeEqual(hash, account.hash)) {
-        if (registerFail()) return;
-        setStatus(signinStatus, "Email or password is not correct.", "error");
+      const res = await authFetch("/token?grant_type=password", {
+        method: "POST",
+        body: { email, password },
+      });
+      if (!res.ok) {
+        if ((res.status === 400 || res.status === 401) && isBadPassword(res.data)) {
+          if (registerFail()) return;
+        }
+        setStatus(signinStatus, signInError(res.data), "error");
         return;
       }
+      const session = toSession(res.data);
+      if (!session) {
+        setStatus(signinStatus, "Could not sign in. Try again.", "error");
+        return;
+      }
+      session.remember = remember.checked;
+      writeStored(session);
       fails = 0;
-      startSession(account.id, remember.checked);
-      signinForm.reset();
-      enter(account);
+      const entered = await enterAccount(session, signinStatus, true);
+      if (entered) signinForm.reset();
     } catch {
-      setStatus(signinStatus, "Sign in failed. Try again.", "error");
+      setStatus(signinStatus, "Could not sign in. Check your connection and try again.", "error");
     } finally {
       signinButton.disabled = false;
       signinButton.textContent = "Sign in";
     }
   });
-
-  function registerFail() {
-    fails += 1;
-    if (fails >= MAX_FAILS) {
-      fails = 0;
-      lockUntil = Date.now() + LOCK_MS;
-      setStatus(signinStatus, "Too many tries. Wait 30 seconds.", "error");
-      return true;
-    }
-    return false;
-  }
 
   $("copyManifest").addEventListener("click", async () => {
     const button = $("copyManifest");
@@ -537,10 +722,114 @@
     }, 2200);
   });
 
-  const session = readSession();
-  if (session) {
-    const account = readAccounts().find((a) => a.id === session.id);
-    if (account) enter(account, false);
-    else clearSession();
+  // Page start
+
+  function readHashParams() {
+    const raw = String(window.location.hash || "").replace(/^#/, "");
+    if (!raw) return null;
+    const params = new URLSearchParams(raw);
+    return params.has("access_token") || params.has("error") || params.has("error_code") ? params : null;
+  }
+
+  async function sessionFromLink(params) {
+    const token = params.get("access_token");
+    if (!token) return null;
+    const res = await authFetch("/user", { token });
+    if (!res.ok || !res.data || typeof res.data.id !== "string") return null;
+    return toSession({
+      access_token: token,
+      refresh_token: params.get("refresh_token") || "",
+      expires_at: params.get("expires_at"),
+      expires_in: params.get("expires_in"),
+      user: { id: res.data.id, email: res.data.email },
+    });
+  }
+
+  function clearOldLocalAccounts() {
+    try {
+      localStorage.removeItem("xevon.accounts.v1");
+      localStorage.removeItem("xevon.session.v1");
+      sessionStorage.removeItem("xevon.session.v1");
+    } catch {
+      /* Storage is not open. Nothing to clear. */
+    }
+  }
+
+  function showLinkError(message) {
+    if (!dashboard.hidden) {
+      currentSession = null;
+      dashboard.hidden = true;
+      authPanel.hidden = false;
+      accountHero.hidden = false;
+      teamStats.replaceChildren();
+      teamList.replaceChildren();
+    }
+    showTab("signin");
+    setStatus(signinStatus, message, "error");
+  }
+
+  let handlingHash = false;
+
+  async function handleAuthHash() {
+    if (handlingHash) return false;
+    const params = readHashParams();
+    if (!params) return false;
+    handlingHash = true;
+    try {
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
+      const code = String(params.get("error_code") || params.get("error") || "");
+      if (code) {
+        const text = code + " " + String(params.get("error_description") || "");
+        showLinkError(
+          /expired/i.test(text)
+            ? "This email link has expired. Sign in, or make the account again."
+            : "This email link is not valid. Sign in, or make the account again."
+        );
+        return true;
+      }
+      if (!params.get("access_token")) return true;
+      let session = null;
+      try {
+        session = await sessionFromLink(params);
+      } catch {
+        showLinkError("Could not check your email link. Sign in to try again.");
+        return true;
+      }
+      if (!session) {
+        showLinkError("This email link is not valid. Sign in, or make the account again.");
+        return true;
+      }
+      writeStored(session);
+      await enterAccount(session, signinStatus);
+      return true;
+    } finally {
+      handlingHash = false;
+    }
+  }
+
+  async function start() {
+    clearOldLocalAccounts();
+
+    if (!READY) {
+      setStatus(signinStatus, "Accounts are not set up yet. Try again later.", "error");
+      setStatus(createStatus, "Accounts are not set up yet. Try again later.", "error");
+      return;
+    }
+
+    if (await handleAuthHash()) return;
+
+    const session = await getSession();
+    if (!session) return;
+    await enterAccount(session, signinStatus);
+  }
+
+  window.addEventListener("hashchange", () => {
+    handleAuthHash();
+  });
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", start);
+  } else {
+    start();
   }
 })();
